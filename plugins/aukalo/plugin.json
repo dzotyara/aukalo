@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "aukalo",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "description": "Aukalo: Discord and Telegram bridge for Codex and Claude Code: approval and action alerts, a channel per session, smart delivery, and replies from your phone in Claude Code.",
   "author": {
     "name": "dzotyara"
