@@ -339,6 +339,90 @@ test("an approval sent to both services closes both messages after a Discord cli
   assert.equal(JSON.parse(readFileSync(path.join(env.state, "approvals", `${requestId}.res.json`))).behavior, "allow");
 });
 
+test("a session gets its own Discord channel when the Aukalo category already holds 50", async (t) => {
+  const guild = "123456789012345680";
+  const category = "123456789012345681";
+  const general = "123456789012345682";
+  const owner = "123456789012345671";
+  const botId = "123456789012345677";
+  const permissions = [
+    { id: guild, type: 0, allow: "0", deny: "1024" },
+    { id: botId, type: 1, allow: "68672", deny: "0" },
+    { id: owner, type: 1, allow: "68672", deny: "0" },
+  ];
+  // The main channel plus 49 channels of earlier sessions: the category is full.
+  const channels = [
+    { id: category, type: 4, name: "Aukalo", permission_overwrites: permissions },
+    ...Array.from({ length: 50 }, (_, i) => ({ id: String(BigInt(general) + BigInt(i)), type: 0, parent_id: category })),
+  ];
+  let nextId = 123456789012346000n;
+  const discordPosts = [];
+  const telegramSends = [];
+  t.mock.method(globalThis, "fetch", async (url, options = {}) => {
+    const address = String(url);
+    const body = options.body ? JSON.parse(options.body) : {};
+    if (!address.includes("discord.com")) {
+      const method = address.split("/").pop();
+      if (method === "getMe") return Response.json({ ok: true, result: { id: 1, has_topics_enabled: true } });
+      if (method === "createForumTopic") return Response.json({ ok: true, result: { message_thread_id: 6329 } });
+      if (method === "sendMessage") telegramSends.push(body);
+      return Response.json({ ok: true, result: { message_id: 990 } });
+    }
+    const route = new URL(address).pathname.replace("/api/v10", "");
+    if (route === "/users/@me") return Response.json({ id: botId, bot: true });
+    if (route === `/guilds/${guild}/channels` && options.method === "GET") return Response.json(channels);
+    if (route === `/guilds/${guild}/channels`) {
+      // What Discord answers for a 51st channel in one category.
+      if (channels.filter((c) => c.parent_id === body.parent_id).length >= 50) {
+        return Response.json({ code: 50035, message: "Invalid Form Body", errors: { parent_id: { _errors: [
+          { code: "CHANNEL_PARENT_MAX_CHANNELS", message: "Maximum number of channels in category reached (50)" }] } } },
+        { status: 400 });
+      }
+      discordPosts.push(body);
+      const channel = { id: String(nextId++), ...body };
+      channels.push(channel);
+      return Response.json(channel);
+    }
+    const match = route.match(/^\/channels\/(\d+)\/messages$/);
+    if (match) return Response.json({ id: String(nextId++), channel_id: match[1] });
+    return Response.json({});
+  });
+  // An earlier test cached "Telegram topics off"; this one runs with them on.
+  await bridge.updateState((state) => { delete state.meta.topics; });
+  const settings = { ...await loadSettings(), notificationTarget: "both", topics: true,
+    discordToken: "fake", discordChannel: general, discordOwner: owner, discordGuild: guild, discordCategory: category };
+  const ctx = { sessionId: "full-category", title: "Ai Hardening", project: "neuronet", cwd: "/x/neuronet", host: "Claude Code" };
+  await bridge.deliver(settings, ctx, ["первое"]);
+
+  const [overflow, own] = discordPosts;
+  assert.deepEqual([overflow.name, overflow.type], ["Aukalo 2", 4]);
+  assert.deepEqual(overflow.permission_overwrites, permissions);
+  assert.deepEqual([own.name, own.type], ["🤖・ai-hardening-neuronet", 0]);
+  const overflowId = channels.find((c) => c.name === "Aukalo 2").id;
+  assert.equal(own.parent_id, overflowId);
+  const session = (await bridge.readState()).sessions["full-category"];
+  const ownId = channels.find((c) => c.name === own.name).id;
+  assert.equal(session.discordTopic.id, ownId);
+  assert.ok(session.discordMessageIds.every((id) => id.startsWith(`${ownId}:`)), "nothing went to the shared channel");
+  assert.equal(telegramSends[0].message_thread_id, 6329);
+
+  // The next session fills the same overflow category instead of making another one.
+  await bridge.deliver(settings, { ...ctx, sessionId: "full-category-2", title: "Cleaning" }, ["второе"]);
+  assert.equal(discordPosts.length, 3);
+  assert.equal(discordPosts[2].parent_id, overflowId);
+});
+
+test("a Discord error names Discord's reason, not only the HTTP status", async (t) => {
+  t.mock.method(globalThis, "fetch", async () => Response.json({ code: 50035, message: "Invalid Form Body",
+    errors: { parent_id: { _errors: [{ code: "CHANNEL_PARENT_MAX_CHANNELS",
+      message: "Maximum number of channels in category reached (50)" }] } } }, { status: 400 }));
+  const { discordApi } = await import("../skills/telegram-action-notifier/scripts/lib/discord.mjs");
+  const error = await discordApi({ secret: "fake" }, "POST", "/guilds/1/channels", {}).catch((caught) => caught);
+  assert.equal(error.status, 400);
+  assert.equal(error.message, "Discord: HTTP 400 (Maximum number of channels in category reached (50))");
+  assert.deepEqual(error.reasons, ["CHANNEL_PARENT_MAX_CHANNELS"]);
+});
+
 test("daemon never logs the token", async () => {
   const tg = mockTelegram(() => ({ error: `Unauthorized ${FAKE_TOKEN}`, status: 401 }));
   try {
