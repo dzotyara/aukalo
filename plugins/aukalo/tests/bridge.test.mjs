@@ -510,7 +510,7 @@ test("a session forgotten while its Discord channel is being made stays forgotte
   const ctx = { sessionId: sid, title: "Forget me", project: "neuronet", cwd: "/x/neuronet", host: "Claude Code" };
   await bridge.deliverTo(discordSettings(settings), ctx, ["первое"]);
 
-  assert.equal((await bridge.readState()).sessions[sid]?.discordTopic, undefined, "no channel to route replies from");
+  assert.equal((await bridge.readState()).sessions[sid], undefined, "the delivery did not bring the session back");
   assert.ok(!channels.some((c) => c.type === 0 && c.name === "🤖・forget-me-neuronet"), "the new channel was deleted");
   assert.ok(discordRequests.some(([method, route]) => method === "POST" && route === `/channels/${general}/messages`));
 });
@@ -540,6 +540,68 @@ test("a Discord rename that overlapped another one is done again on the next mes
   const renames = discordRequests.filter(([method, route]) => method === "PATCH" && route === `/channels/${topicId}`);
   assert.equal(renames.length, 2, "the next message sets the name again");
   assert.ok((await bridge.readState()).sessions[sid].discordTopic.name);
+});
+
+test("overlapping Discord renames to the same name keep it, so the next message renames nothing", async (t) => {
+  const sid = "same-rename";
+  const topicId = "123456789012345991";
+  let overlapped = false;
+  const { settings, general, discordRequests } = await fullCategoryServer(t, {
+    onRequest: async (method, route) => {
+      if (overlapped || method !== "PATCH" || route !== `/channels/${topicId}`) return;
+      // Another hook of this session renamed the channel to the same new name meanwhile.
+      overlapped = true;
+      await bridge.updateState((state) => { state.sessions[sid].discordTopic.name = "Release · neuronet"; });
+    },
+  });
+  await bridge.updateState((state) => {
+    state.sessions[sid] = { createdAt: Date.now(), discordTopic: { channel: general, id: topicId, name: "Draft · neuronet" } };
+  });
+  const ctx = { sessionId: sid, title: "Release", project: "neuronet", cwd: "/x/neuronet", host: "Claude Code" };
+  const discord = discordSettings(settings);
+  await bridge.deliverTo(discord, ctx, ["первое"]);
+  await bridge.deliverTo(discord, ctx, ["второе"]);
+
+  assert.ok(overlapped);
+  assert.equal((await bridge.readState()).sessions[sid].discordTopic.name, "Release · neuronet");
+  const renames = discordRequests.filter(([method, route]) => method === "PATCH" && route === `/channels/${topicId}`);
+  assert.equal(renames.length, 1, "no third rename to run into Discord's 2-per-10-minutes limit");
+  const posts = discordRequests.filter(([method, route]) => method === "POST" && route === `/channels/${topicId}/messages`);
+  assert.equal(posts.length, 2, "both messages went to the session channel");
+});
+
+test("a slow Discord gives up on the session channel in time to post in General", async (t) => {
+  let clock = 0;
+  const now = Date.now.bind(Date);
+  const { settings, general, discordRequests } = await fullCategoryServer(t, {
+    // Every Discord request takes 4 s of the hook's 20.
+    onRequest: async () => { clock += 4000; },
+  });
+  t.mock.method(Date, "now", () => now() + clock);
+  const ctx = { sessionId: "slow-discord", title: "Slow", project: "neuronet", cwd: "/x/neuronet", host: "Claude Code" };
+  await bridge.deliverTo(discordSettings(settings), ctx, ["первое"]);
+
+  const { SESSION_CHANNEL_BUDGET_MS } = await import("../skills/telegram-action-notifier/scripts/lib/discord.mjs");
+  const made = discordRequests.findIndex(([method, route]) => method === "POST" && route === `/channels/${general}/messages`);
+  assert.ok(made >= 0, "the message went out in General");
+  // The channel steps stopped at the budget: the General post started before the Stop hook's 20 s
+  // ran out, with its own 8 s still to go.
+  assert.ok(made * 4000 <= SESSION_CHANNEL_BUDGET_MS + 4000, `started after ${made * 4} s`);
+  assert.ok(!discordRequests.some(([method, , body]) => method === "POST" && body?.type === 0), "no session channel was attempted");
+  assert.equal((await bridge.readState()).sessions["slow-discord"].discordTopic, undefined);
+});
+
+test("twin overflow categories are filled oldest first, the one their cleanup keeps", async (t) => {
+  const { settings, channels, discordPosts, permissions } = await fullCategoryServer(t);
+  const older = "123456789012347100";
+  const newer = "123456789012347200";
+  // Listed newer first: list order must not decide.
+  channels.push({ id: newer, type: 4, name: "Aukalo 2", permission_overwrites: permissions },
+    { id: older, type: 4, name: "Aukalo 2", permission_overwrites: permissions });
+  const ctx = { sessionId: "twin-pick", title: "Twin pick", project: "neuronet", cwd: "/x/neuronet", host: "Claude Code" };
+  await bridge.deliverTo(discordSettings(settings), ctx, ["первое"]);
+
+  assert.deepEqual(discordPosts.map((body) => [body.type, body.parent_id]), [[0, older]]);
 });
 
 test("a new Discord session channel asks for the bot and the server's channels at once", async (t) => {

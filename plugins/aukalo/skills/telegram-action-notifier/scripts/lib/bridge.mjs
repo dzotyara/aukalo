@@ -476,6 +476,11 @@ export function reusableTopic(state, ctx, chatId) {
   return known;
 }
 
+// What `ensureTopic` returns for a session forgotten in the settings panel while its
+// Discord channel was being made: the message goes to General, and the delivery must not
+// bring the session back (or keep its message ids for reply routing).
+const FORGOTTEN = Symbol("forgotten");
+
 /**
  * The session's Discord channel. Discord requests run outside the state lock:
  * opening an overflow category takes several of them (8 s timeout each), and
@@ -500,9 +505,11 @@ async function ensureDiscordTopic(settings, ctx) {
       await telegram(settings.token, "editForumTopic", { message_thread_id: known.id, name });
       await updateState((state) => {
         const topic = current(state);
-        if (topic?.id !== known.id) return;
-        // Another rename finished meanwhile, and Discord may have applied the two in
-        // either order: forget the name so the next message sets it again.
+        if (topic?.id !== known.id || topic.name === name) return;
+        // Another rename to a different name finished meanwhile, and Discord may have applied
+        // the two in either order: forget the name so the next message sets it again. (Discord
+        // allows two renames per channel in 10 minutes, so a rename that changes nothing is not
+        // repeated: overlapping renames to one name leave it stored.)
         if (topic.name === known.name) topic.name = name;
         else delete topic.name;
       });
@@ -518,7 +525,7 @@ async function ensureDiscordTopic(settings, ctx) {
   const kept = await updateState((state) => {
     // Forgotten in the settings panel while Discord was answering: stay forgotten.
     const session = state.sessions[ctx.sessionId];
-    if (!session) return null;
+    if (!session) return FORGOTTEN;
     const other = current(state);
     if (other) return other.id;
     session.discordTopic = { channel, id, name };
@@ -687,9 +694,16 @@ async function deliverOne(settings, ctx, parts, { silent, replyMarkup, replyTo, 
     Boolean(ctx.sessionId) &&
     ((ctx.host !== "Codex" && isBossTitle(ctx.title)) || resolveBossId(await readState()) === ctx.sessionId);
   const useTopics = !threadId && ctx.sessionId && settings.topics && !isBoss;
+  let forgotten = false;
+  const topic = async () => {
+    const id = await ensureTopic(settings, ctx);
+    if (id !== FORGOTTEN) return id;
+    forgotten = true;
+    return null;
+  };
   if (useTopics && (await topicsEnabled(settings))) {
     try {
-      threadId = await ensureTopic(settings, ctx);
+      threadId = await topic();
     } catch (error) {
       if (!discord) throw error;
       await logLine(`Discord thread: ${error.message}`);
@@ -726,8 +740,9 @@ async function deliverOne(settings, ctx, parts, { silent, replyMarkup, replyTo, 
     } catch (error) {
       if (discord && threadId && error.status === 404) {
         await updateState((state) => { delete state.sessions[ctx.sessionId]?.discordTopic; });
-        threadId = await ensureTopic(settings, ctx);
-        params.message_thread_id = threadId;
+        threadId = await topic();
+        if (threadId) params.message_thread_id = threadId;
+        else delete params.message_thread_id;
         ids.push((await sendHtml(settings.token, method, params)).message_id);
         continue;
       }
@@ -747,7 +762,7 @@ async function deliverOne(settings, ctx, parts, { silent, replyMarkup, replyTo, 
           delete session.topicName;
         }
       });
-      threadId = closed ? null : await ensureTopic(settings, ctx);
+      threadId = closed ? null : await topic();
       if (threadId) params.message_thread_id = threadId;
       else delete params.message_thread_id;
       message = await sendHtml(settings.token, method, params);
@@ -755,7 +770,8 @@ async function deliverOne(settings, ctx, parts, { silent, replyMarkup, replyTo, 
     ids.push(message.message_id);
   }
 
-  if (ctx.sessionId && ids.length) {
+  // A session forgotten during this delivery stays forgotten: no record, no reply routing.
+  if (ctx.sessionId && ids.length && !forgotten) {
     await updateState((state) => {
       const session = applyContext(state, ctx);
       const key = discord ? "discordMessageIds" : "lastMessageIds";
