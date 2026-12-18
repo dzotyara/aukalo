@@ -94,14 +94,41 @@ function components(markup) {
   })) }));
 }
 
-export async function discordApi(bot, method, route, body) {
+/**
+ * One Discord REST request, 8 s at most. `deadline` (a Date.now() value) cuts
+ * that shorter for a step made of several requests, and refuses to start a
+ * request once it has passed.
+ */
+export async function discordApi(bot, method, route, body, { deadline = Infinity } = {}) {
+  const left = Math.min(8000, deadline - Date.now());
+  if (left <= 0) throw new Error(L("Discord: не хватило времени", "Discord: out of time"));
   const response = await fetch(`https://discord.com/api/v10${route}`, {
     method, headers: { Authorization: `Bot ${bot.secret}`, "Content-Type": "application/json" },
     body: body === undefined ? undefined : JSON.stringify(body),
-    signal: AbortSignal.timeout(8000),
+    signal: AbortSignal.timeout(left),
   }).catch(() => { throw new Error(L("Discord: ошибка сети", "Discord: network error")); });
-  if (!response.ok) throw Object.assign(new Error(`Discord: HTTP ${response.status}`), { status: response.status });
+  if (!response.ok) throw await discordError(response);
   return response.status === 204 ? null : response.json();
+}
+
+/**
+ * An HTTP error with Discord's own reason, so the log says why ("Maximum number
+ * of channels in category reached (50)") and not only "HTTP 400". Error bodies
+ * carry codes and field messages, never the token.
+ */
+async function discordError(response) {
+  const body = await response.json().catch(() => null);
+  const reasons = [];
+  const walk = (node) => {
+    if (!node || typeof node !== "object") return;
+    for (const item of node._errors ?? []) reasons.push(item);
+    for (const [key, value] of Object.entries(node)) if (key !== "_errors") walk(value);
+  };
+  walk(body?.errors);
+  const detail = reasons.map((item) => item.message).filter(Boolean).join("; ") || body?.message || "";
+  return Object.assign(new Error(`Discord: HTTP ${response.status}${detail ? ` (${String(detail).slice(0, 200)})` : ""}`), {
+    status: response.status, code: body?.code, reasons: reasons.map((item) => item.code).filter(Boolean),
+  });
 }
 
 /** Time an upload may take: at least a minute, then 64 KiB/s for the file's size. */
@@ -113,7 +140,7 @@ async function discordUpload(bot, route, form, size) {
     method: "POST", headers: { Authorization: `Bot ${bot.secret}` }, body: form,
     signal: AbortSignal.timeout(uploadTimeoutMs(size)),
   }).catch(() => { throw new Error(L("Discord: ошибка сети", "Discord: network error")); });
-  if (!response.ok) throw Object.assign(new Error(`Discord: HTTP ${response.status}`), { status: response.status });
+  if (!response.ok) throw await discordError(response);
   return response.json();
 }
 
@@ -137,6 +164,61 @@ function privateChannelPermissions(guild, owner, botId) {
     { id: guild, type: 0, allow: "0", deny: VIEW_CHANNEL },
     ...[botId, owner].map((id) => ({ id, type: 1, allow: PERSONAL_ACCESS, deny: "0" })),
   ];
+}
+
+/** The channel has exactly these overwrites: only the owner and the bot see it. */
+function privateForOwner(channel, permissions) {
+  return channel.permission_overwrites?.length === permissions.length &&
+    permissions.every((entry) => channel.permission_overwrites.some((other) =>
+      other.id === entry.id && other.type === entry.type && other.allow === entry.allow && other.deny === entry.deny));
+}
+
+// Discord refuses a 51st channel in one category (HTTP 400, CHANNEL_PARENT_MAX_CHANNELS).
+export const CATEGORY_CHANNEL_LIMIT = 50;
+// How many times a session channel is tried when the chosen category filled up meanwhile.
+const CATEGORY_FULL_ATTEMPTS = 3;
+// Time a new session channel may take, overflow category included. The Stop hook has 20 s,
+// and after this the message (8 s at most) still has to go out, to the channel or to General.
+export const SESSION_CHANNEL_BUDGET_MS = 10_000;
+
+const overflowName = new RegExp(`^${CATEGORY_NAME} (\\d+)$`);
+/** Overflow categories in the order every device fills them: by number, twins oldest first. */
+const byOverflowOrder = (a, b) =>
+  Number(a.name.match(overflowName)[1]) - Number(b.name.match(overflowName)[1]) ||
+  (BigInt(a.id) < BigInt(b.id) ? -1 : BigInt(a.id) > BigInt(b.id) ? 1 : 0);
+
+/**
+ * The category a new session channel goes to: the configured one while it has
+ * room, then "Aukalo 2", "Aukalo 3", … (found by name and private overwrites,
+ * created on demand with the same overwrites). Ended sessions keep their
+ * channels, so without this every session after the 50th fell back to the
+ * shared channel. `channels` is the server's channel list; `deadline` bounds
+ * the requests made here.
+ */
+async function sessionCategory(bot, permissions, channels, deadline) {
+  const used = (id) => channels.filter((channel) => channel.parent_id === id).length;
+  if (used(bot.category) < CATEGORY_CHANNEL_LIMIT) return bot.category;
+  // Twins with one number are tried oldest first: the cleanup below keeps that one.
+  const extra = channels
+    .filter((channel) => channel.type === 4 && overflowName.test(channel.name) && privateForOwner(channel, permissions))
+    .sort(byOverflowOrder);
+  const free = extra.find((category) => used(category.id) < CATEGORY_CHANNEL_LIMIT);
+  if (free) return free.id;
+  const taken = new Set(channels.filter((channel) => channel.type === 4).map((channel) => channel.name));
+  let number = 2;
+  while (taken.has(`${CATEGORY_NAME} ${number}`)) number += 1;
+  const created = await discordApi(bot, "POST", `/guilds/${bot.guild}/channels`, {
+    name: `${CATEGORY_NAME} ${number}`, type: 4, permission_overwrites: permissions,
+  }, { deadline });
+  // Another device that saw the same full categories may have opened this number too.
+  // Everyone keeps the oldest one (the smallest id), and whoever made a newer twin deletes it.
+  const now = await discordApi(bot, "GET", `/guilds/${bot.guild}/channels`, undefined, { deadline }).catch(() => []);
+  const oldest = now
+    .filter((channel) => channel.type === 4 && channel.name === created.name && privateForOwner(channel, permissions))
+    .reduce((best, channel) => (byOverflowOrder(channel, best) < 0 ? channel : best), created);
+  if (oldest.id === created.id) return created.id;
+  await discordApi(bot, "DELETE", `/channels/${created.id}`, undefined, { deadline }).catch(() => {});
+  return oldest.id;
 }
 
 async function imageDataUri(name) {
@@ -231,14 +313,11 @@ export async function setupDiscord(secret, requestedGuild, owner, previous = {})
   const route = `/guilds/${guild}/channels`;
   const channels = await discordApi(bot, "GET", route);
   const permissions = privateChannelPermissions(guild, owner, identity.id);
-  const privateForOwner = (channel) => channel.permission_overwrites?.length === permissions.length &&
-    permissions.every((entry) => channel.permission_overwrites.some((other) =>
-      other.id === entry.id && other.type === entry.type && other.allow === entry.allow && other.deny === entry.deny));
   // Reuse what an earlier setup made (by id, then by current or old name), renaming old names once.
   const pick = (type, names, extra = () => true) =>
     channels.find((c) => c.type === type && previous[type === 4 ? "discordCategory" : "discordChannel"] === c.id &&
-      privateForOwner(c) && extra(c)) ??
-    channels.find((c) => c.type === type && names.includes(c.name) && privateForOwner(c) && extra(c));
+      privateForOwner(c, permissions) && extra(c)) ??
+    channels.find((c) => c.type === type && names.includes(c.name) && privateForOwner(c, permissions) && extra(c));
   const refresh = async (channel, patch) => {
     const changed = Object.entries(patch).filter(([key, value]) => channel[key] !== value);
     if (!changed.length) return channel;
@@ -312,13 +391,29 @@ export async function discordCall(bot, method, params) {
   switch (method) {
     case "createForumTopic": {
       if (bot.guild && bot.category) {
-        const identity = await botUser(bot);
-        const created = await discordApi(bot, "POST", `/guilds/${bot.guild}/channels`, {
-          name: channelName(params.name), type: 0, parent_id: bot.category,
-          ...(params.description ? { topic: params.description.slice(0, 1024) } : {}),
-          permission_overwrites: privateChannelPermissions(bot.guild, bot.owner, identity.id),
-        });
-        return { message_thread_id: created.id };
+        // Opening an overflow category takes up to five requests: past the budget the
+        // caller posts in General instead, so the Stop hook still gets its message out.
+        const deadline = Date.now() + SESSION_CHANNEL_BUDGET_MS;
+        const listing = () => discordApi(bot, "GET", `/guilds/${bot.guild}/channels`, undefined, { deadline });
+        // Asked together: the first message of a session waits for these, the channel and the message.
+        const [identity, first] = await Promise.all([botUser(bot), listing()]);
+        const permissions = privateChannelPermissions(bot.guild, bot.owner, identity.id);
+        let channels = first;
+        // The category is picked from a snapshot of the server: another device can take its
+        // last slot before this channel lands. Then look again (the next overflow category).
+        for (let attempt = 1; ; attempt += 1) {
+          try {
+            const created = await discordApi(bot, "POST", `/guilds/${bot.guild}/channels`, {
+              name: channelName(params.name), type: 0, parent_id: await sessionCategory(bot, permissions, channels, deadline),
+              ...(params.description ? { topic: params.description.slice(0, 1024) } : {}),
+              permission_overwrites: permissions,
+            }, { deadline });
+            return { message_thread_id: created.id };
+          } catch (error) {
+            if (attempt >= CATEGORY_FULL_ATTEMPTS || !error.reasons?.includes("CHANNEL_PARENT_MAX_CHANNELS")) throw error;
+            channels = await listing();
+          }
+        }
       }
       const thread = await discordApi(bot, "POST", `/channels/${bot.channel}/threads`, {
         name: threadName(params.name), type: 11, auto_archive_duration: 1440,

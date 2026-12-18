@@ -13,7 +13,7 @@ const env = isolatedHome();
 process.env.CLAUDE_PLUGIN_ROOT = "/plugins/telegram-action-notifier";
 
 const bridge = await import("../skills/telegram-action-notifier/scripts/lib/bridge.mjs");
-const { loadSettings } = await import("../skills/telegram-action-notifier/scripts/lib/common.mjs");
+const { discordSettings, loadSettings } = await import("../skills/telegram-action-notifier/scripts/lib/common.mjs");
 const ENTRY = fileURLToPath(new URL("../skills/telegram-action-notifier/scripts/telegram-action-notifier.mjs", import.meta.url));
 
 // A live pid in daemon.pid keeps ensureDaemon() from spawning a real poller.
@@ -337,6 +337,302 @@ test("an approval sent to both services closes both messages after a Discord cli
   assert.equal(calls.filter((call) => call.method === "PATCH").length, 1);
   assert.equal(calls.filter((call) => call.url.endsWith("/editMessageText")).length, 1);
   assert.equal(JSON.parse(readFileSync(path.join(env.state, "approvals", `${requestId}.res.json`))).behavior, "allow");
+});
+
+/**
+ * A Discord server whose Aukalo category is full (the main channel plus 49
+ * earlier sessions), answering a 51st channel the way Discord does. Telegram
+ * runs alongside with topics on. `onCreate(body)` runs before each channel POST,
+ * `onRequest(method, route, body)` before every Discord request.
+ */
+async function fullCategoryServer(t, { onCreate = async () => {}, onRequest = async () => {}, secret = "fake" } = {}) {
+  const guild = "123456789012345680";
+  const category = "123456789012345681";
+  const general = "123456789012345682";
+  const owner = "123456789012345671";
+  const botId = "123456789012345677";
+  const permissions = [
+    { id: guild, type: 0, allow: "0", deny: "1024" },
+    { id: botId, type: 1, allow: "68672", deny: "0" },
+    { id: owner, type: 1, allow: "68672", deny: "0" },
+  ];
+  const channels = [
+    { id: category, type: 4, name: "Aukalo", permission_overwrites: permissions },
+    ...Array.from({ length: 50 }, (_, i) => ({ id: String(BigInt(general) + BigInt(i)), type: 0, parent_id: category })),
+  ];
+  let nextId = 123456789012346000n;
+  const discordPosts = [];
+  const discordRequests = [];
+  const telegramSends = [];
+  t.mock.method(globalThis, "fetch", async (url, options = {}) => {
+    const address = String(url);
+    const body = options.body ? JSON.parse(options.body) : {};
+    if (!address.includes("discord.com")) {
+      const method = address.split("/").pop();
+      if (method === "getMe") return Response.json({ ok: true, result: { id: 1, has_topics_enabled: true } });
+      if (method === "createForumTopic") return Response.json({ ok: true, result: { message_thread_id: 6329 } });
+      if (method === "sendMessage") telegramSends.push(body);
+      return Response.json({ ok: true, result: { message_id: 990 } });
+    }
+    const route = new URL(address).pathname.replace("/api/v10", "");
+    discordRequests.push([options.method, route, body]);
+    await onRequest(options.method, route, body);
+    if (route === "/users/@me") return Response.json({ id: botId, bot: true });
+    if (route === `/guilds/${guild}/channels` && options.method === "GET") return Response.json(structuredClone(channels));
+    if (route === `/guilds/${guild}/channels`) {
+      await onCreate(body, channels);
+      // What Discord answers for a 51st channel in one category.
+      if (channels.filter((c) => c.parent_id === body.parent_id).length >= 50) {
+        return Response.json({ code: 50035, message: "Invalid Form Body", errors: { parent_id: { _errors: [
+          { code: "CHANNEL_PARENT_MAX_CHANNELS", message: "Maximum number of channels in category reached (50)" }] } } },
+        { status: 400 });
+      }
+      discordPosts.push(body);
+      const channel = { id: String(nextId++), ...body };
+      channels.push(channel);
+      return Response.json(channel);
+    }
+    const match = route.match(/^\/channels\/(\d+)\/messages$/);
+    if (match) return Response.json({ id: String(nextId++), channel_id: match[1] });
+    const gone = route.match(/^\/channels\/(\d+)$/);
+    const at = gone && options.method === "DELETE" ? channels.findIndex((c) => c.id === gone[1]) : -1;
+    if (at >= 0) channels.splice(at, 1);
+    return Response.json({});
+  });
+  // An earlier test cached "Telegram topics off"; these run with them on.
+  await bridge.updateState((state) => { delete state.meta.topics; });
+  const settings = { ...await loadSettings(), notificationTarget: "both", topics: true,
+    discordToken: secret, discordChannel: general, discordOwner: owner, discordGuild: guild, discordCategory: category };
+  return { settings, channels, discordPosts, discordRequests, telegramSends, permissions, general };
+}
+
+test("a session gets its own Discord channel when the Aukalo category already holds 50", async (t) => {
+  const { settings, channels, discordPosts, telegramSends, permissions } = await fullCategoryServer(t);
+  const ctx = { sessionId: "full-category", title: "Ai Hardening", project: "neuronet", cwd: "/x/neuronet", host: "Claude Code" };
+  await bridge.deliver(settings, ctx, ["первое"]);
+
+  const [overflow, own] = discordPosts;
+  assert.deepEqual([overflow.name, overflow.type], ["Aukalo 2", 4]);
+  assert.deepEqual(overflow.permission_overwrites, permissions);
+  assert.deepEqual([own.name, own.type], ["🤖・ai-hardening-neuronet", 0]);
+  const overflowId = channels.find((c) => c.name === "Aukalo 2").id;
+  assert.equal(own.parent_id, overflowId);
+  const session = (await bridge.readState()).sessions["full-category"];
+  const ownId = channels.find((c) => c.name === own.name).id;
+  assert.equal(session.discordTopic.id, ownId);
+  assert.ok(session.discordMessageIds.every((id) => id.startsWith(`${ownId}:`)), "nothing went to the shared channel");
+  assert.equal(telegramSends[0].message_thread_id, 6329);
+
+  // The next session fills the same overflow category instead of making another one.
+  await bridge.deliver(settings, { ...ctx, sessionId: "full-category-2", title: "Cleaning" }, ["второе"]);
+  assert.equal(discordPosts.length, 3);
+  assert.equal(discordPosts[2].parent_id, overflowId);
+});
+
+test("a session channel goes to the next overflow category when another device took the last slot", async (t) => {
+  let raced = false;
+  const { settings, channels, discordPosts, general, permissions } = await fullCategoryServer(t, {
+    onCreate: async (body, list) => {
+      const overflow = list.find((c) => c.name === "Aukalo 2");
+      if (raced || body.type !== 0 || body.parent_id !== overflow?.id) return;
+      // Between this device's look at the server and its request, another one filled "Aukalo 2".
+      raced = true;
+      list.push({ id: "123456789012347999", type: 0, parent_id: overflow.id });
+    },
+  });
+  // "Aukalo 2" already exists with 49 channels: one free slot at the time of the look.
+  const overflowId = "123456789012347000";
+  channels.push({ id: overflowId, type: 4, name: "Aukalo 2", permission_overwrites: permissions },
+    ...Array.from({ length: 49 }, (_, i) => ({ id: String(123456789012347001n + BigInt(i)), type: 0, parent_id: overflowId })));
+  const ctx = { sessionId: "raced-category", title: "Race", project: "neuronet", cwd: "/x/neuronet", host: "Claude Code" };
+  await bridge.deliver(settings, ctx, ["первое"]);
+
+  assert.ok(raced);
+  const third = channels.find((c) => c.name === "Aukalo 3");
+  assert.ok(third, "a third category was opened");
+  const own = discordPosts.find((body) => body.type === 0);
+  assert.equal(own.parent_id, third.id);
+  const session = (await bridge.readState()).sessions["raced-category"];
+  assert.ok(session.discordMessageIds.every((id) => !id.startsWith(`${general}:`)), "nothing went to the shared channel");
+});
+
+test("opening a Discord session channel does not hold the state lock", async (t) => {
+  let saved = false;
+  const { settings } = await fullCategoryServer(t, {
+    onCreate: async () => {
+      if (saved) return;
+      // Another process (say, a /mute in the daemon) saves state while the channel is being made.
+      const quick = await Promise.race([
+        bridge.updateState((state) => { state.meta.lockProbe = "kept"; return true; }),
+        new Promise((resolve) => setTimeout(() => resolve(false), 2000)),
+      ]);
+      saved = true;
+      assert.equal(quick, true, "the state lock was free during the Discord requests");
+    },
+  });
+  const ctx = { sessionId: "lock-free", title: "Locks", project: "neuronet", cwd: "/x/neuronet", host: "Claude Code" };
+  await bridge.deliver(settings, ctx, ["первое"]);
+
+  const state = await bridge.readState();
+  assert.ok(saved);
+  assert.equal(state.meta.lockProbe, "kept", "the other write survived");
+  assert.ok(state.sessions["lock-free"].discordTopic?.id);
+  await bridge.updateState((current) => { delete current.meta.lockProbe; });
+});
+
+test("two devices opening the same overflow category keep only the older one", async (t) => {
+  let twin = null;
+  const { settings, channels, discordPosts, discordRequests } = await fullCategoryServer(t, {
+    onCreate: async (body, list) => {
+      if (twin || body.type !== 4) return;
+      // Another device saw the same full server and opened "Aukalo 2" a moment earlier.
+      twin = { id: "123456789012345999", type: 4, name: body.name, permission_overwrites: body.permission_overwrites };
+      list.push(twin);
+    },
+  });
+  const ctx = { sessionId: "twin-category", title: "Twins", project: "neuronet", cwd: "/x/neuronet", host: "Claude Code" };
+  await bridge.deliver(settings, ctx, ["первое"]);
+
+  assert.ok(twin);
+  assert.deepEqual(channels.filter((c) => c.type === 4 && c.name === "Aukalo 2").map((c) => c.id), [twin.id]);
+  assert.ok(discordRequests.some(([method, route]) => method === "DELETE" && route.startsWith("/channels/")));
+  assert.equal(discordPosts.find((body) => body.type === 0).parent_id, twin.id);
+});
+
+test("a session forgotten while its Discord channel is being made stays forgotten", async (t) => {
+  const sid = "forgotten-midway";
+  const { settings, channels, discordRequests, general } = await fullCategoryServer(t, {
+    onCreate: async (body) => {
+      // The owner clicks Forget in the settings panel while Discord is answering.
+      if (body.type === 0) await bridge.forgetSession({}, sid);
+    },
+  });
+  const ctx = { sessionId: sid, title: "Forget me", project: "neuronet", cwd: "/x/neuronet", host: "Claude Code" };
+  await bridge.deliverTo(discordSettings(settings), ctx, ["первое"]);
+
+  assert.equal((await bridge.readState()).sessions[sid], undefined, "the delivery did not bring the session back");
+  assert.ok(!channels.some((c) => c.type === 0 && c.name === "🤖・forget-me-neuronet"), "the new channel was deleted");
+  assert.ok(discordRequests.some(([method, route]) => method === "POST" && route === `/channels/${general}/messages`));
+});
+
+test("a Discord rename that overlapped another one is done again on the next message", async (t) => {
+  const sid = "overlapping-rename";
+  const topicId = "123456789012345990";
+  let overlapped = false;
+  const { settings, general, discordRequests } = await fullCategoryServer(t, {
+    onRequest: async (method, route) => {
+      if (overlapped || method !== "PATCH" || route !== `/channels/${topicId}`) return;
+      // Another delivery's rename to "Draft" finished while this one was in flight.
+      overlapped = true;
+      await bridge.updateState((state) => { state.sessions[sid].discordTopic.name = "Draft · neuronet"; });
+    },
+  });
+  await bridge.updateState((state) => {
+    state.sessions[sid] = { createdAt: Date.now(), discordTopic: { channel: general, id: topicId, name: "Original · neuronet" } };
+  });
+  const ctx = { sessionId: sid, title: "Release", project: "neuronet", cwd: "/x/neuronet", host: "Claude Code" };
+  const discord = discordSettings(settings);
+  await bridge.deliverTo(discord, ctx, ["первое"]);
+
+  assert.ok(overlapped);
+  assert.equal((await bridge.readState()).sessions[sid].discordTopic.name, undefined, "the shown name is unknown");
+  await bridge.deliverTo(discord, ctx, ["второе"]);
+  const renames = discordRequests.filter(([method, route]) => method === "PATCH" && route === `/channels/${topicId}`);
+  assert.equal(renames.length, 2, "the next message sets the name again");
+  assert.ok((await bridge.readState()).sessions[sid].discordTopic.name);
+});
+
+test("overlapping Discord renames to the same name keep it, so the next message renames nothing", async (t) => {
+  const sid = "same-rename";
+  const topicId = "123456789012345991";
+  let overlapped = false;
+  const { settings, general, discordRequests } = await fullCategoryServer(t, {
+    onRequest: async (method, route) => {
+      if (overlapped || method !== "PATCH" || route !== `/channels/${topicId}`) return;
+      // Another hook of this session renamed the channel to the same new name meanwhile.
+      overlapped = true;
+      await bridge.updateState((state) => { state.sessions[sid].discordTopic.name = "Release · neuronet"; });
+    },
+  });
+  await bridge.updateState((state) => {
+    state.sessions[sid] = { createdAt: Date.now(), discordTopic: { channel: general, id: topicId, name: "Draft · neuronet" } };
+  });
+  const ctx = { sessionId: sid, title: "Release", project: "neuronet", cwd: "/x/neuronet", host: "Claude Code" };
+  const discord = discordSettings(settings);
+  await bridge.deliverTo(discord, ctx, ["первое"]);
+  await bridge.deliverTo(discord, ctx, ["второе"]);
+
+  assert.ok(overlapped);
+  assert.equal((await bridge.readState()).sessions[sid].discordTopic.name, "Release · neuronet");
+  const renames = discordRequests.filter(([method, route]) => method === "PATCH" && route === `/channels/${topicId}`);
+  assert.equal(renames.length, 1, "no third rename to run into Discord's 2-per-10-minutes limit");
+  const posts = discordRequests.filter(([method, route]) => method === "POST" && route === `/channels/${topicId}/messages`);
+  assert.equal(posts.length, 2, "both messages went to the session channel");
+});
+
+test("a slow Discord gives up on the session channel in time to post in General", async (t) => {
+  let clock = 0;
+  const now = Date.now.bind(Date);
+  const { settings, general, discordRequests } = await fullCategoryServer(t, {
+    // Every Discord request takes 4 s of the hook's 20.
+    onRequest: async () => { clock += 4000; },
+  });
+  t.mock.method(Date, "now", () => now() + clock);
+  const ctx = { sessionId: "slow-discord", title: "Slow", project: "neuronet", cwd: "/x/neuronet", host: "Claude Code" };
+  await bridge.deliverTo(discordSettings(settings), ctx, ["первое"]);
+
+  const { SESSION_CHANNEL_BUDGET_MS } = await import("../skills/telegram-action-notifier/scripts/lib/discord.mjs");
+  const made = discordRequests.findIndex(([method, route]) => method === "POST" && route === `/channels/${general}/messages`);
+  assert.ok(made >= 0, "the message went out in General");
+  // The channel steps stopped at the budget: the General post started before the Stop hook's 20 s
+  // ran out, with its own 8 s still to go.
+  assert.ok(made * 4000 <= SESSION_CHANNEL_BUDGET_MS + 4000, `started after ${made * 4} s`);
+  assert.ok(!discordRequests.some(([method, , body]) => method === "POST" && body?.type === 0), "no session channel was attempted");
+  assert.equal((await bridge.readState()).sessions["slow-discord"].discordTopic, undefined);
+});
+
+test("twin overflow categories are filled oldest first, the one their cleanup keeps", async (t) => {
+  const { settings, channels, discordPosts, permissions } = await fullCategoryServer(t);
+  const older = "123456789012347100";
+  const newer = "123456789012347200";
+  // Listed newer first: list order must not decide.
+  channels.push({ id: newer, type: 4, name: "Aukalo 2", permission_overwrites: permissions },
+    { id: older, type: 4, name: "Aukalo 2", permission_overwrites: permissions });
+  const ctx = { sessionId: "twin-pick", title: "Twin pick", project: "neuronet", cwd: "/x/neuronet", host: "Claude Code" };
+  await bridge.deliverTo(discordSettings(settings), ctx, ["первое"]);
+
+  assert.deepEqual(discordPosts.map((body) => [body.type, body.parent_id]), [[0, older]]);
+});
+
+test("a new Discord session channel asks for the bot and the server's channels at once", async (t) => {
+  let together = false;
+  let server = null;
+  server = await fullCategoryServer(t, {
+    secret: "fake-not-yet-identified",
+    onRequest: async (_method, route) => {
+      if (route !== "/users/@me") return;
+      for (let i = 0; i < 50 && !together; i += 1) {
+        together = server?.discordRequests.some(([method, other]) => method === "GET" && other.endsWith("/channels")) ?? false;
+        if (!together) await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+    },
+  });
+  const ctx = { sessionId: "parallel-lookup", title: "Parallel", project: "neuronet", cwd: "/x/neuronet", host: "Claude Code" };
+  await bridge.deliverTo(discordSettings(server.settings), ctx, ["первое"]);
+
+  assert.ok(together, "the channel list was requested before the bot identity came back");
+  assert.ok((await bridge.readState()).sessions["parallel-lookup"].discordTopic?.id);
+});
+
+test("a Discord error names Discord's reason, not only the HTTP status", async (t) => {
+  t.mock.method(globalThis, "fetch", async () => Response.json({ code: 50035, message: "Invalid Form Body",
+    errors: { parent_id: { _errors: [{ code: "CHANNEL_PARENT_MAX_CHANNELS",
+      message: "Maximum number of channels in category reached (50)" }] } } }, { status: 400 }));
+  const { discordApi } = await import("../skills/telegram-action-notifier/scripts/lib/discord.mjs");
+  const error = await discordApi({ secret: "fake" }, "POST", "/guilds/1/channels", {}).catch((caught) => caught);
+  assert.equal(error.status, 400);
+  assert.equal(error.message, "Discord: HTTP 400 (Maximum number of channels in category reached (50))");
+  assert.deepEqual(error.reasons, ["CHANNEL_PARENT_MAX_CHANNELS"]);
 });
 
 test("daemon never logs the token", async () => {

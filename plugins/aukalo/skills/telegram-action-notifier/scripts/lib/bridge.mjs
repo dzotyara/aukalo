@@ -476,30 +476,72 @@ export function reusableTopic(state, ctx, chatId) {
   return known;
 }
 
+// What `ensureTopic` returns for a session forgotten in the settings panel while its
+// Discord channel was being made: the message goes to General, and the delivery must not
+// bring the session back (or keep its message ids for reply routing).
+const FORGOTTEN = Symbol("forgotten");
+
+/**
+ * The session's Discord channel. Discord requests run outside the state lock:
+ * opening an overflow category takes several of them (8 s timeout each), and
+ * a lock older than 20 s counts as stale, so holding it would let this write
+ * an old snapshot over what another process saved meanwhile (a /mute, say).
+ */
+async function ensureDiscordTopic(settings, ctx) {
+  const channel = settings.token.channel;
+  const { name, known } = await updateState((state) => {
+    const session = applyContext(state, ctx);
+    return {
+      name: topicName(ctx.title, ctx.project, session.parent),
+      known: session.discordTopic?.channel === channel ? { ...session.discordTopic } : null,
+    };
+  });
+  const current = (state) => {
+    const topic = state.sessions[ctx.sessionId]?.discordTopic;
+    return topic?.channel === channel ? topic : null;
+  };
+  if (known) {
+    if (known.name !== name) {
+      await telegram(settings.token, "editForumTopic", { message_thread_id: known.id, name });
+      await updateState((state) => {
+        const topic = current(state);
+        if (topic?.id !== known.id || topic.name === name) return;
+        // Another rename to a different name finished meanwhile, and Discord may have applied
+        // the two in either order: forget the name so the next message sets it again. (Discord
+        // allows two renames per channel in 10 minutes, so a rename that changes nothing is not
+        // repeated: overlapping renames to one name leave it stored.)
+        if (topic.name === known.name) topic.name = name;
+        else delete topic.name;
+      });
+    }
+    return known.id;
+  }
+  const description = L(
+    `Сессия «${ctx.title ?? "без названия"}»${ctx.project ? ` · ${ctx.project}` : ""}. Ответ здесь уйдёт в эту сессию.`,
+    `Session “${ctx.title ?? "untitled"}”${ctx.project ? ` · ${ctx.project}` : ""}. Replies here go to this session.`,
+  );
+  const topic = await telegram(settings.token, "createForumTopic", { name, description });
+  const id = topic.message_thread_id;
+  const kept = await updateState((state) => {
+    // Forgotten in the settings panel while Discord was answering: stay forgotten.
+    const session = state.sessions[ctx.sessionId];
+    if (!session) return FORGOTTEN;
+    const other = current(state);
+    if (other) return other.id;
+    session.discordTopic = { channel, id, name };
+    return id;
+  });
+  // Another hook of this session made its channel first, or the session is gone: drop this one.
+  if (kept !== id) {
+    await telegram(settings.token, "deleteForumTopic", { message_thread_id: id })
+      .catch((error) => logLine(`Discord duplicate channel: ${error.message}`));
+  }
+  return kept;
+}
+
 /** Create the session topic lazily, or rename it when the title changed. */
 async function ensureTopic(settings, ctx) {
-  if (settings.token?.channel) {
-    return updateState(async (state) => {
-      const session = applyContext(state, ctx);
-      const channel = settings.token.channel;
-      const name = topicName(ctx.title, ctx.project, session.parent);
-      const known = session.discordTopic;
-      if (known?.channel === channel) {
-        if (known.name !== name) {
-          await telegram(settings.token, "editForumTopic", { message_thread_id: known.id, name });
-          known.name = name;
-        }
-        return known.id;
-      }
-      const description = L(
-        `Сессия «${ctx.title ?? "без названия"}»${ctx.project ? ` · ${ctx.project}` : ""}. Ответ здесь уйдёт в эту сессию.`,
-        `Session “${ctx.title ?? "untitled"}”${ctx.project ? ` · ${ctx.project}` : ""}. Replies here go to this session.`,
-      );
-      const topic = await telegram(settings.token, "createForumTopic", { name, description });
-      session.discordTopic = { channel, id: topic.message_thread_id, name };
-      return topic.message_thread_id;
-    });
-  }
+  if (settings.token?.channel) return ensureDiscordTopic(settings, ctx);
   return withLock(async () => {
     const state = await readState();
     const session = applyContext(state, ctx);
@@ -652,9 +694,16 @@ async function deliverOne(settings, ctx, parts, { silent, replyMarkup, replyTo, 
     Boolean(ctx.sessionId) &&
     ((ctx.host !== "Codex" && isBossTitle(ctx.title)) || resolveBossId(await readState()) === ctx.sessionId);
   const useTopics = !threadId && ctx.sessionId && settings.topics && !isBoss;
+  let forgotten = false;
+  const topic = async () => {
+    const id = await ensureTopic(settings, ctx);
+    if (id !== FORGOTTEN) return id;
+    forgotten = true;
+    return null;
+  };
   if (useTopics && (await topicsEnabled(settings))) {
     try {
-      threadId = await ensureTopic(settings, ctx);
+      threadId = await topic();
     } catch (error) {
       if (!discord) throw error;
       await logLine(`Discord thread: ${error.message}`);
@@ -690,9 +739,10 @@ async function deliverOne(settings, ctx, parts, { silent, replyMarkup, replyTo, 
       message = await sendHtml(settings.token, method, params);
     } catch (error) {
       if (discord && threadId && error.status === 404) {
-        await updateState((state) => { delete state.sessions[ctx.sessionId].discordTopic; });
-        threadId = await ensureTopic(settings, ctx);
-        params.message_thread_id = threadId;
+        await updateState((state) => { delete state.sessions[ctx.sessionId]?.discordTopic; });
+        threadId = await topic();
+        if (threadId) params.message_thread_id = threadId;
+        else delete params.message_thread_id;
         ids.push((await sendHtml(settings.token, method, params)).message_id);
         continue;
       }
@@ -712,7 +762,7 @@ async function deliverOne(settings, ctx, parts, { silent, replyMarkup, replyTo, 
           delete session.topicName;
         }
       });
-      threadId = closed ? null : await ensureTopic(settings, ctx);
+      threadId = closed ? null : await topic();
       if (threadId) params.message_thread_id = threadId;
       else delete params.message_thread_id;
       message = await sendHtml(settings.token, method, params);
@@ -720,7 +770,8 @@ async function deliverOne(settings, ctx, parts, { silent, replyMarkup, replyTo, 
     ids.push(message.message_id);
   }
 
-  if (ctx.sessionId && ids.length) {
+  // A session forgotten during this delivery stays forgotten: no record, no reply routing.
+  if (ctx.sessionId && ids.length && !forgotten) {
     await updateState((state) => {
       const session = applyContext(state, ctx);
       const key = discord ? "discordMessageIds" : "lastMessageIds";
