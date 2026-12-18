@@ -339,7 +339,12 @@ test("an approval sent to both services closes both messages after a Discord cli
   assert.equal(JSON.parse(readFileSync(path.join(env.state, "approvals", `${requestId}.res.json`))).behavior, "allow");
 });
 
-test("a session gets its own Discord channel when the Aukalo category already holds 50", async (t) => {
+/**
+ * A Discord server whose Aukalo category is full (the main channel plus 49
+ * earlier sessions), answering a 51st channel the way Discord does. Telegram
+ * runs alongside with topics on. `onCreate(body)` runs before each channel POST.
+ */
+async function fullCategoryServer(t, { onCreate = async () => {} } = {}) {
   const guild = "123456789012345680";
   const category = "123456789012345681";
   const general = "123456789012345682";
@@ -350,7 +355,6 @@ test("a session gets its own Discord channel when the Aukalo category already ho
     { id: botId, type: 1, allow: "68672", deny: "0" },
     { id: owner, type: 1, allow: "68672", deny: "0" },
   ];
-  // The main channel plus 49 channels of earlier sessions: the category is full.
   const channels = [
     { id: category, type: 4, name: "Aukalo", permission_overwrites: permissions },
     ...Array.from({ length: 50 }, (_, i) => ({ id: String(BigInt(general) + BigInt(i)), type: 0, parent_id: category })),
@@ -370,8 +374,9 @@ test("a session gets its own Discord channel when the Aukalo category already ho
     }
     const route = new URL(address).pathname.replace("/api/v10", "");
     if (route === "/users/@me") return Response.json({ id: botId, bot: true });
-    if (route === `/guilds/${guild}/channels` && options.method === "GET") return Response.json(channels);
+    if (route === `/guilds/${guild}/channels` && options.method === "GET") return Response.json(structuredClone(channels));
     if (route === `/guilds/${guild}/channels`) {
+      await onCreate(body, channels);
       // What Discord answers for a 51st channel in one category.
       if (channels.filter((c) => c.parent_id === body.parent_id).length >= 50) {
         return Response.json({ code: 50035, message: "Invalid Form Body", errors: { parent_id: { _errors: [
@@ -387,10 +392,15 @@ test("a session gets its own Discord channel when the Aukalo category already ho
     if (match) return Response.json({ id: String(nextId++), channel_id: match[1] });
     return Response.json({});
   });
-  // An earlier test cached "Telegram topics off"; this one runs with them on.
+  // An earlier test cached "Telegram topics off"; these run with them on.
   await bridge.updateState((state) => { delete state.meta.topics; });
   const settings = { ...await loadSettings(), notificationTarget: "both", topics: true,
     discordToken: "fake", discordChannel: general, discordOwner: owner, discordGuild: guild, discordCategory: category };
+  return { settings, channels, discordPosts, telegramSends, permissions, general };
+}
+
+test("a session gets its own Discord channel when the Aukalo category already holds 50", async (t) => {
+  const { settings, channels, discordPosts, telegramSends, permissions } = await fullCategoryServer(t);
   const ctx = { sessionId: "full-category", title: "Ai Hardening", project: "neuronet", cwd: "/x/neuronet", host: "Claude Code" };
   await bridge.deliver(settings, ctx, ["первое"]);
 
@@ -410,6 +420,57 @@ test("a session gets its own Discord channel when the Aukalo category already ho
   await bridge.deliver(settings, { ...ctx, sessionId: "full-category-2", title: "Cleaning" }, ["второе"]);
   assert.equal(discordPosts.length, 3);
   assert.equal(discordPosts[2].parent_id, overflowId);
+});
+
+test("a session channel goes to the next overflow category when another device took the last slot", async (t) => {
+  let raced = false;
+  const { settings, channels, discordPosts, general, permissions } = await fullCategoryServer(t, {
+    onCreate: async (body, list) => {
+      const overflow = list.find((c) => c.name === "Aukalo 2");
+      if (raced || body.type !== 0 || body.parent_id !== overflow?.id) return;
+      // Between this device's look at the server and its request, another one filled "Aukalo 2".
+      raced = true;
+      list.push({ id: "123456789012347999", type: 0, parent_id: overflow.id });
+    },
+  });
+  // "Aukalo 2" already exists with 49 channels: one free slot at the time of the look.
+  const overflowId = "123456789012347000";
+  channels.push({ id: overflowId, type: 4, name: "Aukalo 2", permission_overwrites: permissions },
+    ...Array.from({ length: 49 }, (_, i) => ({ id: String(123456789012347001n + BigInt(i)), type: 0, parent_id: overflowId })));
+  const ctx = { sessionId: "raced-category", title: "Race", project: "neuronet", cwd: "/x/neuronet", host: "Claude Code" };
+  await bridge.deliver(settings, ctx, ["первое"]);
+
+  assert.ok(raced);
+  const third = channels.find((c) => c.name === "Aukalo 3");
+  assert.ok(third, "a third category was opened");
+  const own = discordPosts.find((body) => body.type === 0);
+  assert.equal(own.parent_id, third.id);
+  const session = (await bridge.readState()).sessions["raced-category"];
+  assert.ok(session.discordMessageIds.every((id) => !id.startsWith(`${general}:`)), "nothing went to the shared channel");
+});
+
+test("opening a Discord session channel does not hold the state lock", async (t) => {
+  let saved = false;
+  const { settings } = await fullCategoryServer(t, {
+    onCreate: async () => {
+      if (saved) return;
+      // Another process (say, a /mute in the daemon) saves state while the channel is being made.
+      const quick = await Promise.race([
+        bridge.updateState((state) => { state.meta.lockProbe = "kept"; return true; }),
+        new Promise((resolve) => setTimeout(() => resolve(false), 2000)),
+      ]);
+      saved = true;
+      assert.equal(quick, true, "the state lock was free during the Discord requests");
+    },
+  });
+  const ctx = { sessionId: "lock-free", title: "Locks", project: "neuronet", cwd: "/x/neuronet", host: "Claude Code" };
+  await bridge.deliver(settings, ctx, ["первое"]);
+
+  const state = await bridge.readState();
+  assert.ok(saved);
+  assert.equal(state.meta.lockProbe, "kept", "the other write survived");
+  assert.ok(state.sessions["lock-free"].discordTopic?.id);
+  await bridge.updateState((current) => { delete current.meta.lockProbe; });
 });
 
 test("a Discord error names Discord's reason, not only the HTTP status", async (t) => {

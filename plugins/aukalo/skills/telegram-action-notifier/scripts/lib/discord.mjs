@@ -168,6 +168,8 @@ function privateForOwner(channel, permissions) {
 
 // Discord refuses a 51st channel in one category (HTTP 400, CHANNEL_PARENT_MAX_CHANNELS).
 export const CATEGORY_CHANNEL_LIMIT = 50;
+// How many times a session channel is tried when the chosen category filled up meanwhile.
+const CATEGORY_FULL_ATTEMPTS = 3;
 
 /**
  * The category a new session channel goes to: the configured one while it has
@@ -367,12 +369,20 @@ export async function discordCall(bot, method, params) {
       if (bot.guild && bot.category) {
         const identity = await botUser(bot);
         const permissions = privateChannelPermissions(bot.guild, bot.owner, identity.id);
-        const created = await discordApi(bot, "POST", `/guilds/${bot.guild}/channels`, {
-          name: channelName(params.name), type: 0, parent_id: await sessionCategory(bot, permissions),
-          ...(params.description ? { topic: params.description.slice(0, 1024) } : {}),
-          permission_overwrites: permissions,
-        });
-        return { message_thread_id: created.id };
+        // The category is picked from a snapshot of the server: another device can take its
+        // last slot before this channel lands. Then look again (the next overflow category).
+        for (let attempt = 1; ; attempt += 1) {
+          try {
+            const created = await discordApi(bot, "POST", `/guilds/${bot.guild}/channels`, {
+              name: channelName(params.name), type: 0, parent_id: await sessionCategory(bot, permissions),
+              ...(params.description ? { topic: params.description.slice(0, 1024) } : {}),
+              permission_overwrites: permissions,
+            });
+            return { message_thread_id: created.id };
+          } catch (error) {
+            if (attempt >= CATEGORY_FULL_ATTEMPTS || !error.reasons?.includes("CHANNEL_PARENT_MAX_CHANNELS")) throw error;
+          }
+        }
       }
       const thread = await discordApi(bot, "POST", `/channels/${bot.channel}/threads`, {
         name: threadName(params.name), type: 11, auto_archive_duration: 1440,

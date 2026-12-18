@@ -476,30 +476,59 @@ export function reusableTopic(state, ctx, chatId) {
   return known;
 }
 
+/**
+ * The session's Discord channel. Discord requests run outside the state lock:
+ * opening an overflow category takes several of them (8 s timeout each), and
+ * a lock older than 20 s counts as stale, so holding it would let this write
+ * an old snapshot over what another process saved meanwhile (a /mute, say).
+ */
+async function ensureDiscordTopic(settings, ctx) {
+  const channel = settings.token.channel;
+  const { name, known } = await updateState((state) => {
+    const session = applyContext(state, ctx);
+    return {
+      name: topicName(ctx.title, ctx.project, session.parent),
+      known: session.discordTopic?.channel === channel ? { ...session.discordTopic } : null,
+    };
+  });
+  const current = (state) => {
+    const topic = state.sessions[ctx.sessionId]?.discordTopic;
+    return topic?.channel === channel ? topic : null;
+  };
+  if (known) {
+    if (known.name !== name) {
+      await telegram(settings.token, "editForumTopic", { message_thread_id: known.id, name });
+      await updateState((state) => {
+        const topic = current(state);
+        if (topic?.id === known.id) topic.name = name;
+      });
+    }
+    return known.id;
+  }
+  const description = L(
+    `Сессия «${ctx.title ?? "без названия"}»${ctx.project ? ` · ${ctx.project}` : ""}. Ответ здесь уйдёт в эту сессию.`,
+    `Session “${ctx.title ?? "untitled"}”${ctx.project ? ` · ${ctx.project}` : ""}. Replies here go to this session.`,
+  );
+  const topic = await telegram(settings.token, "createForumTopic", { name, description });
+  const id = topic.message_thread_id;
+  const kept = await updateState((state) => {
+    const session = applyContext(state, ctx);
+    const other = current(state);
+    if (other) return other.id;
+    session.discordTopic = { channel, id, name };
+    return id;
+  });
+  // Another hook of this session made its channel first: drop the duplicate.
+  if (kept !== id) {
+    await telegram(settings.token, "deleteForumTopic", { message_thread_id: id })
+      .catch((error) => logLine(`Discord duplicate channel: ${error.message}`));
+  }
+  return kept;
+}
+
 /** Create the session topic lazily, or rename it when the title changed. */
 async function ensureTopic(settings, ctx) {
-  if (settings.token?.channel) {
-    return updateState(async (state) => {
-      const session = applyContext(state, ctx);
-      const channel = settings.token.channel;
-      const name = topicName(ctx.title, ctx.project, session.parent);
-      const known = session.discordTopic;
-      if (known?.channel === channel) {
-        if (known.name !== name) {
-          await telegram(settings.token, "editForumTopic", { message_thread_id: known.id, name });
-          known.name = name;
-        }
-        return known.id;
-      }
-      const description = L(
-        `Сессия «${ctx.title ?? "без названия"}»${ctx.project ? ` · ${ctx.project}` : ""}. Ответ здесь уйдёт в эту сессию.`,
-        `Session “${ctx.title ?? "untitled"}”${ctx.project ? ` · ${ctx.project}` : ""}. Replies here go to this session.`,
-      );
-      const topic = await telegram(settings.token, "createForumTopic", { name, description });
-      session.discordTopic = { channel, id: topic.message_thread_id, name };
-      return topic.message_thread_id;
-    });
-  }
+  if (settings.token?.channel) return ensureDiscordTopic(settings, ctx);
   return withLock(async () => {
     const state = await readState();
     const session = applyContext(state, ctx);
