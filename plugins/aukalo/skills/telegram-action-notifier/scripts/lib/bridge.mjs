@@ -500,7 +500,11 @@ async function ensureDiscordTopic(settings, ctx) {
       await telegram(settings.token, "editForumTopic", { message_thread_id: known.id, name });
       await updateState((state) => {
         const topic = current(state);
-        if (topic?.id === known.id) topic.name = name;
+        if (topic?.id !== known.id) return;
+        // Another rename finished meanwhile, and Discord may have applied the two in
+        // either order: forget the name so the next message sets it again.
+        if (topic.name === known.name) topic.name = name;
+        else delete topic.name;
       });
     }
     return known.id;
@@ -512,13 +516,15 @@ async function ensureDiscordTopic(settings, ctx) {
   const topic = await telegram(settings.token, "createForumTopic", { name, description });
   const id = topic.message_thread_id;
   const kept = await updateState((state) => {
-    const session = applyContext(state, ctx);
+    // Forgotten in the settings panel while Discord was answering: stay forgotten.
+    const session = state.sessions[ctx.sessionId];
+    if (!session) return null;
     const other = current(state);
     if (other) return other.id;
     session.discordTopic = { channel, id, name };
     return id;
   });
-  // Another hook of this session made its channel first: drop the duplicate.
+  // Another hook of this session made its channel first, or the session is gone: drop this one.
   if (kept !== id) {
     await telegram(settings.token, "deleteForumTopic", { message_thread_id: id })
       .catch((error) => logLine(`Discord duplicate channel: ${error.message}`));
@@ -719,7 +725,7 @@ async function deliverOne(settings, ctx, parts, { silent, replyMarkup, replyTo, 
       message = await sendHtml(settings.token, method, params);
     } catch (error) {
       if (discord && threadId && error.status === 404) {
-        await updateState((state) => { delete state.sessions[ctx.sessionId].discordTopic; });
+        await updateState((state) => { delete state.sessions[ctx.sessionId]?.discordTopic; });
         threadId = await ensureTopic(settings, ctx);
         params.message_thread_id = threadId;
         ids.push((await sendHtml(settings.token, method, params)).message_id);
